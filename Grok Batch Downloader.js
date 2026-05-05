@@ -28,6 +28,9 @@
     stopRequested: false,
     dryRun: true,
     deleteAfterDL: false,
+    startFrom: 1,
+    currentFileNum: 0,
+    totalSeen: 0,
     processed: new Set(),
     countTried: 0,
     countDownloaded: 0,
@@ -390,6 +393,21 @@
       ...document.querySelectorAll("[data-state='open'] [role='dialog']"),
       ...document.querySelectorAll("[data-state='open'][role='dialog']"),
     ];
+
+    // Also look for any visible modal/overlay that contains "Are you sure"
+    if (!candidates.length) {
+      const allDivs = document.querySelectorAll("div, section, aside");
+      for (const el of allDivs) {
+        const txt = (el.innerText || "").slice(0, 200);
+        if (/are you sure/i.test(txt)) {
+          const style = window.getComputedStyle(el);
+          if (style && style.display !== "none" && (style.position === "fixed" || style.position === "absolute")) {
+            candidates.push(el);
+          }
+        }
+      }
+    }
+
     for (let i = candidates.length - 1; i >= 0; i--) {
       const d = candidates[i];
       const style = window.getComputedStyle(d);
@@ -414,6 +432,40 @@
       if (/cancel|keep|close|no/.test(t)) return false;
       return /delete|confirm|yes|ok/.test(t);
     }) || null;
+  }
+
+  // -------------------------------------------------------
+  // Auto-confirm: watches for "Are you sure?" dialogs and clicks Delete
+  // -------------------------------------------------------
+  let _autoConfirmTimer = null;
+
+  function autoConfirmTick() {
+    try {
+      const dialog = findOpenDialog();
+      if (!dialog) return;
+
+      const confirmBtn = findConfirmButton(dialog);
+      if (confirmBtn) {
+        log("Auto-confirm: clicking Delete in dialog");
+        confirmBtn.click();
+      }
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function startAutoConfirm() {
+    if (_autoConfirmTimer) return;
+    _autoConfirmTimer = setInterval(autoConfirmTick, 400);
+    log("Auto-confirm watcher started");
+  }
+
+  function stopAutoConfirm() {
+    if (_autoConfirmTimer) {
+      clearInterval(_autoConfirmTimer);
+      _autoConfirmTimer = null;
+      log("Auto-confirm watcher stopped");
+    }
   }
 
   async function waitForDialog(timeoutMs) {
@@ -553,7 +605,7 @@
   // -------------------------------------------------------
   // Core download logic
   // -------------------------------------------------------
-  async function downloadOne(row) {
+  async function downloadOne(row, fileNum) {
     if (!row || !row.fileId) return false;
 
     const fileId = row.fileId;
@@ -561,9 +613,16 @@
 
     if (S.processed.has(fileId)) return false;
     S.processed.add(fileId);
+    S.currentFileNum = fileNum;
     S.countTried += 1;
 
-    setStatus(`${now()} - Target: ${fileName} (dryRun=${S.dryRun})`);
+    if (fileNum < S.startFrom) {
+      setStatus(`${now()} - #${fileNum} skip (start from #${S.startFrom})`);
+      S.countSkipped += 1;
+      return true;
+    }
+
+    setStatus(`${now()} - #${fileNum}/${S.totalSeen} ${fileName}`);
     markRowVisually(row, "downloading");
 
     if (S.dryRun) {
@@ -643,13 +702,17 @@
 
   async function mainLoop() {
     let idlePasses = 0;
+    let globalIndex = 0;
 
     while (S.running && !S.stopRequested) {
-      const rows = getFileRows().filter((r) => !S.processed.has(r.fileId));
+      const allRows = getFileRows();
+      const rows = allRows.filter((r) => !S.processed.has(r.fileId));
+      S.totalSeen = allRows.length + S.processed.size;
+
       if (!rows.length) {
         const grew = await scrollToLoadMore();
         idlePasses += 1;
-        setStatus(`${now()} - No new rows (idle ${idlePasses}/${CFG.scrollIdlePassesToStop})`);
+        setStatus(`${now()} - No new rows (idle ${idlePasses}/${CFG.scrollIdlePassesToStop}), total seen: ${S.totalSeen}`);
         if (!grew && idlePasses >= CFG.scrollIdlePassesToStop) break;
         await sleep(350);
         continue;
@@ -658,16 +721,18 @@
       idlePasses = 0;
       for (const r of rows) {
         if (!S.running || S.stopRequested) break;
-        await downloadOne(r);
+        globalIndex = S.processed.size + 1;
+        await downloadOne(r, globalIndex);
         updateCounters();
       }
     }
 
     S.running = false;
     S.stopRequested = false;
+    stopAutoConfirm();
     updateButtons();
     setStatus(
-      `${now()} - Stopped. tried=${S.countTried} ok=${S.countDownloaded} del=${S.countDeleted} skipped=${S.countSkipped} failed=${S.countFailed}`
+      `${now()} - Stopped at #${S.currentFileNum}. ok=${S.countDownloaded} del=${S.countDeleted} skip=${S.countSkipped} fail=${S.countFailed}`
     );
   }
 
@@ -677,7 +742,7 @@
   function updateCounters() {
     const el = document.getElementById("gbdl_counts");
     if (!el) return;
-    el.textContent = `tried: ${S.countTried} | ok: ${S.countDownloaded} | del: ${S.countDeleted} | skip: ${S.countSkipped} | fail: ${S.countFailed} | dry: ${S.dryRun}`;
+    el.textContent = `#${S.currentFileNum}/${S.totalSeen} | ok: ${S.countDownloaded} | del: ${S.countDeleted} | skip: ${S.countSkipped} | fail: ${S.countFailed}`;
   }
 
   function updateButtons() {
@@ -756,7 +821,12 @@
       <div class="row">
         <label class="muted">
           <input id="gbdl_delafdl" type="checkbox" />
-          Delete after download
+          Delete after DL
+        </label>
+        <label class="muted" style="margin-left:auto; display:flex; align-items:center; gap:4px;">
+          Start from #
+          <input id="gbdl_startfrom" type="number" min="1" value="1"
+            style="width:60px; background:rgba(255,255,255,0.1); color:#fff; border:1px solid rgba(255,255,255,0.2); border-radius:6px; padding:3px 6px; font-size:12px;" />
         </label>
       </div>
 
@@ -765,7 +835,7 @@
         <span>Allow multiple downloads if the browser asks.</span>
       </div>
 
-      <div id="gbdl_counts" class="muted" style="margin-top:8px;">tried: 0 | ok: 0 | del: 0 | skip: 0 | fail: 0 | dry: true</div>
+      <div id="gbdl_counts" class="muted" style="margin-top:8px;">#0/0 | ok: 0 | del: 0 | skip: 0 | fail: 0</div>
       <div id="gbdl_status" class="status">Idle</div>
     `;
 
@@ -778,6 +848,10 @@
 
     document.getElementById("gbdl_delafdl").addEventListener("change", (e) => {
       S.deleteAfterDL = !!e.target.checked;
+    });
+
+    document.getElementById("gbdl_startfrom").addEventListener("change", (e) => {
+      S.startFrom = Math.max(1, parseInt(e.target.value, 10) || 1);
     });
 
     document.getElementById("gbdl_start").addEventListener("click", async () => {
@@ -797,16 +871,19 @@
         return;
       }
 
+      S.startFrom = Math.max(1, parseInt(document.getElementById("gbdl_startfrom").value, 10) || 1);
       S.running = true;
       S.stopRequested = false;
+      if (S.deleteAfterDL) startAutoConfirm();
       updateButtons();
       updateCounters();
-      setStatus(`${now()} - Started (userId=${S.userId || "none"})`);
+      setStatus(`${now()} - Started from #${S.startFrom} (userId=${S.userId || "none"})`);
 
       await sleep(100);
       mainLoop().catch((e) => {
         S.running = false;
         S.stopRequested = false;
+        stopAutoConfirm();
         updateButtons();
         setStatus(`${now()} - ERROR: ${String(e && e.message ? e.message : e)}`);
         console.error(e);
@@ -816,6 +893,7 @@
     document.getElementById("gbdl_stop").addEventListener("click", () => {
       if (!S.running) return;
       S.stopRequested = true;
+      stopAutoConfirm();
       setStatus(`${now()} - Stop requested`);
       updateButtons();
     });
