@@ -1,6 +1,6 @@
 // ==UserScript==
-// @name         Grok Files - Bulk Download
-// @namespace    alexds9
+// @name         Grok Files - Bulk Download SSV 2.0
+// @namespace    serg_weblife4us
 // @version      0.2.0
 // @description  Bulk-downloads items from https://grok.com/files via direct media URLs
 // @match        https://grok.com/files*
@@ -17,20 +17,27 @@
     stepDelayMs: 1200,
     scrollIdlePassesToStop: 4,
     downloadTimeoutMs: 120000,
+    deleteStepDelayMs: 50,
+    dialogWaitMs: 2500,
+    deleteWaitMs: 1500,
+    maxDeleteRetries: 2,
   };
 
   const S = {
     running: false,
     stopRequested: false,
     dryRun: true,
+    deleteAfterDL: false,
     processed: new Set(),
     countTried: 0,
     countDownloaded: 0,
     countSkipped: 0,
     countFailed: 0,
+    countDeleted: 0,
     lastStatus: "",
     userId: null,
     fileMetadata: new Map(),
+    lastDeleteSignals: new Map(),
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -112,20 +119,32 @@
     }
   }
 
+  function captureUuidFromUrl(url) {
+    const m = String(url).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    return m ? m[1] : null;
+  }
+
   function patchFetch() {
     const orig = window.fetch;
     if (typeof orig !== "function") return;
 
     window.fetch = async function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = (init && init.method) ? String(init.method).toUpperCase() : "GET";
       const res = await orig.apply(this, arguments);
       try {
-        const url = typeof input === "string" ? input : (input && input.url) || "";
         if (/\/(media|files|file|posts)/i.test(url)) {
           const clone = res.clone();
           clone
             .json()
             .then(extractMetadataFromResponse)
             .catch(() => {});
+        }
+        const uuid = captureUuidFromUrl(url);
+        if (uuid && (method === "DELETE" || /\/files\b/i.test(url))) {
+          S.lastDeleteSignals.set(uuid, {
+            ok: !!res && res.ok, ts: Date.now(), url, status: res ? res.status : 0,
+          });
         }
       } catch (e) {
         /* ignore */
@@ -141,6 +160,7 @@
     const origSend = X.prototype.send;
 
     X.prototype.open = function (method, url) {
+      this.__gbdl_method = method ? String(method).toUpperCase() : "GET";
       this.__gbdl_url = url || "";
       return origOpen.apply(this, arguments);
     };
@@ -149,11 +169,19 @@
       this.addEventListener("loadend", () => {
         try {
           const url = this.__gbdl_url || "";
-          if (!/\/(media|files|file|posts)/i.test(url)) return;
-          if (this.status < 200 || this.status >= 300) return;
-          const text = this.responseText || "";
-          if (!text.startsWith("{") && !text.startsWith("[")) return;
-          extractMetadataFromResponse(JSON.parse(text));
+          const method = this.__gbdl_method || "GET";
+          if (/\/(media|files|file|posts)/i.test(url) && this.status >= 200 && this.status < 300) {
+            const text = this.responseText || "";
+            if (text.startsWith("{") || text.startsWith("[")) {
+              extractMetadataFromResponse(JSON.parse(text));
+            }
+          }
+          const uuid = captureUuidFromUrl(url);
+          if (uuid && (method === "DELETE" || /\/files\b/i.test(url))) {
+            S.lastDeleteSignals.set(uuid, {
+              ok: this.status >= 200 && this.status < 300, ts: Date.now(), url, status: this.status,
+            });
+          }
         } catch (e) {
           /* ignore */
         }
@@ -322,6 +350,207 @@
   }
 
   // -------------------------------------------------------
+  // Delete helpers (from Grok Batch Deleter)
+  // -------------------------------------------------------
+  function isElementInDOM(el) {
+    return !!(el && el.ownerDocument && el.ownerDocument.contains(el));
+  }
+
+  function makeClickable(btn) {
+    if (!btn) return;
+    btn.classList.remove("hidden");
+    btn.style.display = "inline-flex";
+    btn.style.visibility = "visible";
+    btn.style.opacity = "1";
+    btn.style.pointerEvents = "auto";
+    btn.style.width = "auto";
+  }
+
+  function firePointerEvents(el) {
+    if (!el) return;
+    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) {
+      try {
+        el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      } catch (e) {
+        el.dispatchEvent(new Event(type, { bubbles: true }));
+      }
+    }
+  }
+
+  function findDeleteButton(row) {
+    const btn = row.li.querySelector('button[aria-label="Delete file"]')
+             || row.a.querySelector('button[aria-label="Delete file"]');
+    return btn || null;
+  }
+
+  function findOpenDialog() {
+    const candidates = [
+      ...document.querySelectorAll('[role="alertdialog"]'),
+      ...document.querySelectorAll('[role="dialog"]'),
+      ...document.querySelectorAll("[data-state='open'] [role='dialog']"),
+      ...document.querySelectorAll("[data-state='open'][role='dialog']"),
+    ];
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      const d = candidates[i];
+      const style = window.getComputedStyle(d);
+      if (style && style.display !== "none" && style.visibility !== "hidden" && d.offsetParent !== null) return d;
+    }
+    return candidates.length ? candidates[candidates.length - 1] : null;
+  }
+
+  function findConfirmButton(dialog) {
+    if (!dialog) return null;
+    const aria =
+      dialog.querySelector('button[aria-label="Delete"]') ||
+      dialog.querySelector('button[aria-label*="Delete"]') ||
+      dialog.querySelector('button[aria-label*="Confirm"]');
+    if (aria) return aria;
+
+    const buttons = Array.from(dialog.querySelectorAll("button"));
+    const text = (b) => (b.innerText || b.textContent || "").trim().toLowerCase();
+    return buttons.find((b) => {
+      const t = text(b);
+      if (!t) return false;
+      if (/cancel|keep|close|no/.test(t)) return false;
+      return /delete|confirm|yes|ok/.test(t);
+    }) || null;
+  }
+
+  async function waitForDialog(timeoutMs) {
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+      const d = findOpenDialog();
+      if (d) return d;
+      await sleep(60);
+    }
+    return null;
+  }
+
+  async function waitForInlineConfirmButton(row, timeoutMs) {
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+      const btn =
+        row.li.querySelector('button[aria-label="Delete"]') ||
+        row.li.querySelector('button[aria-label*="Delete"]');
+      if (btn) return btn;
+      await sleep(50);
+    }
+    return null;
+  }
+
+  async function waitForDeleteSignal(fileId, timeoutMs) {
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+      const sig = S.lastDeleteSignals.get(fileId);
+      if (sig && sig.ok) return sig;
+      await sleep(80);
+    }
+    return null;
+  }
+
+  async function waitRowGone(row, timeoutMs) {
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+      if (!isElementInDOM(row.li)) return true;
+      await sleep(80);
+    }
+    return false;
+  }
+
+  async function deleteFileRow(row) {
+    const fileId = row.fileId;
+    const fileName = row.fileName || fileId;
+
+    // React may have re-rendered the list during download; re-find the row.
+    const freshRows = getFileRows();
+    const freshRow = freshRows.find((r) => r.fileId === fileId);
+    const target = freshRow || row;
+
+    if (!isElementInDOM(target.li)) {
+      log("Row already gone from DOM for", fileId);
+      S.countDeleted += 1;
+      return true;
+    }
+
+    setStatus(`${now()} - Deleting ${fileName}`);
+
+    // Scroll into view & hover to reveal hidden action buttons.
+    target.li.scrollIntoView({ block: "center", inline: "nearest" });
+    firePointerEvents(target.li);
+    firePointerEvents(target.a);
+    await sleep(250);
+
+    for (let attempt = 1; attempt <= CFG.maxDeleteRetries; attempt++) {
+      if (!S.running || S.stopRequested) return false;
+
+      setStatus(`${now()} - Deleting ${fileName} (attempt ${attempt}/${CFG.maxDeleteRetries})`);
+
+      // 1) Click trash button
+      const delBtn = findDeleteButton(target);
+      if (!delBtn) {
+        setStatus(`${now()} - No delete button for ${fileName} (attempt ${attempt})`);
+        firePointerEvents(target.li);
+        await sleep(300);
+        continue;
+      }
+
+      makeClickable(delBtn);
+      await sleep(30);
+      delBtn.click();
+      await sleep(CFG.deleteStepDelayMs);
+
+      // 2) Confirm: inline check button first, dialog fallback
+      const inlineConfirm = await waitForInlineConfirmButton(target, 2000);
+      if (inlineConfirm) {
+        makeClickable(inlineConfirm);
+        await sleep(30);
+        inlineConfirm.click();
+        await sleep(CFG.deleteStepDelayMs);
+      } else {
+        const dialog = await waitForDialog(CFG.dialogWaitMs);
+        if (!dialog) {
+          setStatus(`${now()} - No confirm UI for ${fileName} (attempt ${attempt}), retrying`);
+          await sleep(CFG.deleteStepDelayMs);
+          continue;
+        }
+
+        const confirmBtn = findConfirmButton(dialog);
+        if (!confirmBtn) {
+          setStatus(`${now()} - No confirm button for ${fileName} (attempt ${attempt}), retrying`);
+          await sleep(CFG.deleteStepDelayMs);
+          continue;
+        }
+
+        confirmBtn.click();
+        await sleep(CFG.deleteStepDelayMs);
+      }
+
+      // 3) Wait for delete to land (network signal OR row disappears)
+      const sig = await waitForDeleteSignal(fileId, CFG.deleteWaitMs);
+      if (sig && sig.ok) {
+        const gone = await waitRowGone(target, 1200);
+        if (!gone && isElementInDOM(target.li)) target.li.remove();
+        S.countDeleted += 1;
+        setStatus(`${now()} - Deleted OK: ${fileName} (status ${sig.status})`);
+        return true;
+      }
+
+      const gone = await waitRowGone(target, 1800);
+      if (gone) {
+        S.countDeleted += 1;
+        setStatus(`${now()} - Deleted (row gone): ${fileName}`);
+        return true;
+      }
+
+      setStatus(`${now()} - Delete uncertain for ${fileName} (attempt ${attempt}), retrying`);
+      await sleep(CFG.deleteStepDelayMs);
+    }
+
+    setStatus(`${now()} - Delete failed after ${CFG.maxDeleteRetries} attempts for ${fileName}`);
+    return false;
+  }
+
+  // -------------------------------------------------------
   // Core download logic
   // -------------------------------------------------------
   async function downloadOne(row) {
@@ -386,6 +615,12 @@
         S.countDownloaded += 1;
         markRowVisually(row, "downloaded");
         setStatus(`${now()} - Downloaded OK: ${fileName} (${ext}, ${(blob.size / 1024).toFixed(0)} KB)`);
+
+        if (S.deleteAfterDL) {
+          await sleep(300);
+          await deleteFileRow(row);
+        }
+
         await sleep(CFG.stepDelayMs);
         return true;
       } catch (e) {
@@ -432,7 +667,7 @@
     S.stopRequested = false;
     updateButtons();
     setStatus(
-      `${now()} - Stopped. tried=${S.countTried} ok=${S.countDownloaded} skipped=${S.countSkipped} failed=${S.countFailed}`
+      `${now()} - Stopped. tried=${S.countTried} ok=${S.countDownloaded} del=${S.countDeleted} skipped=${S.countSkipped} failed=${S.countFailed}`
     );
   }
 
@@ -442,7 +677,7 @@
   function updateCounters() {
     const el = document.getElementById("gbdl_counts");
     if (!el) return;
-    el.textContent = `tried: ${S.countTried} | ok: ${S.countDownloaded} | skip: ${S.countSkipped} | fail: ${S.countFailed} | dry: ${S.dryRun}`;
+    el.textContent = `tried: ${S.countTried} | ok: ${S.countDownloaded} | del: ${S.countDeleted} | skip: ${S.countSkipped} | fail: ${S.countFailed} | dry: ${S.dryRun}`;
   }
 
   function updateButtons() {
@@ -518,13 +753,19 @@
           Dry run
         </label>
       </div>
+      <div class="row">
+        <label class="muted">
+          <input id="gbdl_delafdl" type="checkbox" />
+          Delete after download
+        </label>
+      </div>
 
       <div class="row muted">
         <span class="warn">Tip:</span>
         <span>Allow multiple downloads if the browser asks.</span>
       </div>
 
-      <div id="gbdl_counts" class="muted" style="margin-top:8px;">tried: 0 | ok: 0 | skip: 0 | fail: 0 | dry: true</div>
+      <div id="gbdl_counts" class="muted" style="margin-top:8px;">tried: 0 | ok: 0 | del: 0 | skip: 0 | fail: 0 | dry: true</div>
       <div id="gbdl_status" class="status">Idle</div>
     `;
 
@@ -533,6 +774,10 @@
     document.getElementById("gbdl_dryrun").addEventListener("change", (e) => {
       S.dryRun = !!e.target.checked;
       updateCounters();
+    });
+
+    document.getElementById("gbdl_delafdl").addEventListener("change", (e) => {
+      S.deleteAfterDL = !!e.target.checked;
     });
 
     document.getElementById("gbdl_start").addEventListener("click", async () => {
