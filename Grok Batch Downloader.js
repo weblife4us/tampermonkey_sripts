@@ -222,31 +222,61 @@
     const text = (row.fileName || "").toLowerCase();
     const isVideo = /video|\.mp4/.test(text);
 
+    // Universal content URL works for both uploaded and generated files
+    const urls = [
+      `${base}/${fileId}/content`,
+    ];
+
     if (isVideo) {
-      return [
+      urls.push(
         `${base}/generated/${fileId}/generated_video.mp4`,
         `${base}/generated/${fileId}/generated_video_hd.mp4`,
-        `${base}/${fileId}/content`,
-        `${base}/generated/${fileId}/image.jpg`,
-        `${base}/generated/${fileId}/image.png`,
-      ];
+      );
     }
-    return [
-      `${base}/${fileId}/content`,
+
+    urls.push(
       `${base}/generated/${fileId}/image.jpg`,
       `${base}/generated/${fileId}/image.png`,
       `${base}/generated/${fileId}/generated_video.mp4`,
       `${base}/generated/${fileId}/generated_video_hd.mp4`,
-    ];
+    );
+
+    // For uploaded files, the original filename may be in the URL
+    const origName = (row.fileName || "").split(" ")[0];
+    if (origName && /\.\w{1,10}$/.test(origName)) {
+      urls.push(`${base}/${fileId}/${encodeURIComponent(origName)}`);
+      urls.push(`${base}/uploaded/${fileId}/${encodeURIComponent(origName)}`);
+      urls.push(`${base}/uploads/${fileId}/${encodeURIComponent(origName)}`);
+    }
+
+    // Generic uploaded patterns
+    urls.push(
+      `${base}/uploaded/${fileId}/content`,
+      `${base}/uploads/${fileId}/content`,
+    );
+
+    // De-dup
+    return [...new Set(urls)];
   }
 
   function extFromContentType(ct) {
+    if (!ct) return null;
     const map = {
       "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
-      "video/mp4": "mp4", "video/webm": "webm",
+      "image/svg+xml": "svg", "image/bmp": "bmp", "image/tiff": "tiff",
+      "video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov",
+      "audio/mpeg": "mp3", "audio/wav": "wav", "audio/ogg": "ogg",
+      "application/pdf": "pdf", "application/zip": "zip",
+      "application/x-tar": "tar", "application/gzip": "gz",
+      "text/plain": "txt", "text/html": "html", "text/css": "css",
+      "text/javascript": "js", "text/x-python": "py",
+      "application/json": "json", "application/xml": "xml",
+      "application/x-sh": "sh", "application/x-shellscript": "sh",
+      "application/octet-stream": "bin",
     };
+    const lower = ct.toLowerCase();
     for (const [mime, ext] of Object.entries(map)) {
-      if (ct.includes(mime)) return ext;
+      if (lower.includes(mime)) return ext;
     }
     return null;
   }
@@ -321,15 +351,11 @@
     let name = sanitizeFilename(displayName);
     if (!ext) ext = "bin";
 
-    if (new RegExp("\\." + ext + "$", "i").test(name)) return name;
+    // If the name already has a file extension, keep it as-is
+    const existingExt = name.match(/\.(\w{1,10})$/);
+    if (existingExt) return name;
 
-    const hasExt = /\.\w{2,5}$/.test(name);
-    if (hasExt) {
-      name = name.replace(/\.\w{2,5}$/, "." + ext);
-    } else {
-      name += "." + ext;
-    }
-    return name;
+    return name + "." + ext;
   }
 
   function markRowVisually(row, kind) {
